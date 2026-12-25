@@ -1,5 +1,5 @@
 # Chongqing IP Merged List (metowolf + ip2region + GeoCN)
-# Updated: 2026-12-25 16:02:06 +08:00
+# Updated: 2026-12-26 07:47:40 +08:00
 # IPv4: 595 CIDRs (7,614,198 IPs) | IPv6: 141 CIDRs
 14.104.0.0/13
 17.81.37.0/24
