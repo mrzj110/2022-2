@@ -1,0 +1,194 @@
+name: Update Chongqing IP List
+
+on:
+  schedule:
+    - cron: '0 20 * * *' # 每天北京时间 04:00 自动更新
+  workflow_dispatch:     # 支持手动触发
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Extract Chongqing CIDRs from GeoCN.mmdb
+        run: |
+          curl -fsSL https://github.com/ljxi/GeoCN/releases/latest/download/GeoCN.mmdb -o /tmp/GeoCN.mmdb
+          mkdir -p /tmp/geocn-dump
+          cat <<'GOEOF' > /tmp/geocn-dump/main.go
+          package main
+
+          import (
+          	"bufio"
+          	"fmt"
+          	"os"
+          	"strings"
+
+          	"github.com/oschwald/maxminddb-golang"
+          )
+
+          func isChongqing(rec map[string]any) bool {
+          	if v, ok := rec["division_code"]; ok && v != nil {
+          		code := strings.TrimSpace(fmt.Sprint(v))
+          		if len(code) == 6 && strings.HasPrefix(code, "50") {
+          			return true
+          		}
+          	}
+          	for _, k := range []string{"province", "city", "districts"} {
+          		if v, ok := rec[k]; ok && v != nil && strings.Contains(fmt.Sprint(v), "重庆") {
+          			return true
+          		}
+          	}
+          	return false
+          }
+
+          func main() {
+          	db, err := maxminddb.Open("/tmp/GeoCN.mmdb")
+          	if err != nil {
+          		panic(err)
+          	}
+          	defer db.Close()
+
+          	out, err := os.Create("/tmp/geocn_cq.txt")
+          	if err != nil {
+          		panic(err)
+          	}
+          	defer out.Close()
+          	w := bufio.NewWriter(out)
+
+          	nets := db.Networks(maxminddb.SkipAliasedNetworks)
+          	var count int
+          	var sample string
+          	for nets.Next() {
+          		var rec map[string]any
+          		netw, err := nets.Network(&rec)
+          		if err != nil {
+          			panic(err)
+          		}
+          		if isChongqing(rec) {
+          			fmt.Fprintln(w, netw.String())
+          			if sample == "" {
+          				sample = fmt.Sprintf("%s => %v", netw.String(), rec)
+          			}
+          			count++
+          		}
+          	}
+          	if err := nets.Err(); err != nil {
+          		panic(err)
+          	}
+          	w.Flush()
+          	fmt.Printf("GeoCN Chongqing raw CIDRs: %d (sample: %s)\n", count, sample)
+          }
+          GOEOF
+          cd /tmp/geocn-dump
+          go mod init geocn-dump
+          go get github.com/oschwald/maxminddb-golang@v1.13.1
+          go run .
+
+      - name: Merge metowolf + ip2region + GeoCN (IPv4 & IPv6)
+        run: |
+          python3 - <<'EOF'
+          import ipaddress, urllib.request
+          from datetime import datetime, timezone, timedelta
+
+          def fetch(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "cq-ip-merger/1.0"})
+              with urllib.request.urlopen(req, timeout=120) as r:
+                  return r.read().decode("utf-8", errors="ignore")
+
+          v4_sources = {"metowolf": [], "ip2region": [], "geocn": []}
+          v6_sources = {"metowolf": [], "ip2region": [], "geocn": []}
+
+          def add_cidr(src, text):
+              net = ipaddress.ip_network(text, strict=False)
+              if net.version == 4:
+                  v4_sources[src].append(net)
+              else:
+                  v6_sources[src].append(net)
+
+          # 1. metowolf/iplist 重庆 (500000)
+          for line in fetch("https://metowolf.github.io/iplist/data/cncity/500000.txt").splitlines():
+              s = line.strip()
+              if s and not s.startswith("#"):
+                  add_cidr("metowolf", s)
+
+          # 2. lionsoul2014/ip2region IPv4 & IPv6
+          for url in [
+              "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ipv4_source.txt",
+              "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/ipv6_source.txt",
+          ]:
+              for line in fetch(url).splitlines():
+                  if "重庆" not in line:
+                      continue
+                  parts = line.strip().split("|")
+                  if len(parts) < 3:
+                      continue
+                  start_ip = ipaddress.ip_address(parts[0])
+                  end_ip = ipaddress.ip_address(parts[1])
+                  for net in ipaddress.summarize_address_range(start_ip, end_ip):
+                      if net.version == 4:
+                          v4_sources["ip2region"].append(net)
+                      else:
+                          v6_sources["ip2region"].append(net)
+
+          # 3. ljxi/GeoCN.mmdb
+          with open("/tmp/geocn_cq.txt", encoding="utf-8") as f:
+              for line in f:
+                  s = line.strip()
+                  if s:
+                      add_cidr("geocn", s)
+
+          for name in ("metowolf", "ip2region", "geocn"):
+              c4 = list(ipaddress.collapse_addresses(v4_sources[name]))
+              c6 = list(ipaddress.collapse_addresses(v6_sources[name]))
+              print(f"[{name:9s}] IPv4: {len(c4):4d} CIDRs ({sum(n.num_addresses for n in c4):>10,} IPs) | IPv6: {len(c6):4d} CIDRs")
+
+          merged_v4 = list(ipaddress.collapse_addresses(
+              v4_sources["metowolf"] + v4_sources["ip2region"] + v4_sources["geocn"]
+          ))
+          merged_v6 = list(ipaddress.collapse_addresses(
+              v6_sources["metowolf"] + v6_sources["ip2region"] + v6_sources["geocn"]
+          ))
+
+          if len(merged_v4) < 100:
+              raise SystemExit(f"Sanity check failed: too few IPv4 CIDRs ({len(merged_v4)})")
+
+          total_v4_ips = sum(n.num_addresses for n in merged_v4)
+          now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S +08:00")
+          header = (
+              f"# Chongqing IP Merged List (metowolf + ip2region + GeoCN)\n"
+              f"# Updated: {now}\n"
+              f"# IPv4: {len(merged_v4)} CIDRs ({total_v4_ips:,} IPs) | IPv6: {len(merged_v6)} CIDRs\n"
+          )
+
+          with open("chongqing-ipv4.txt", "w", encoding="utf-8", newline="\n") as f:
+              f.write(header)
+              for net in merged_v4:
+                  f.write(f"{net}\n")
+
+          with open("chongqing-ipv6.txt", "w", encoding="utf-8", newline="\n") as f:
+              f.write(header)
+              for net in merged_v6:
+                  f.write(f"{net}\n")
+
+          with open("chongqing-ip.txt", "w", encoding="utf-8", newline="\n") as f:
+              f.write(header)
+              for net in merged_v4:
+                  f.write(f"{net}\n")
+              for net in merged_v6:
+                  f.write(f"{net}\n")
+
+          print(f"[MERGED   ] IPv4: {len(merged_v4):4d} CIDRs ({total_v4_ips:>10,} IPs) | IPv6: {len(merged_v6):4d} CIDRs")
+          EOF
+
+      - name: Commit and push if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add chongqing-ip.txt chongqing-ipv4.txt chongqing-ipv6.txt
+          git diff --cached --quiet || (git commit -m "chore: update chongqing IP lists (v4+v6)" && git push)
